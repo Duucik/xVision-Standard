@@ -1,0 +1,172 @@
+name: Выпуск обычной xVision 1.8.2
+on:
+  push:
+    branches: [release/standard-1.8.2]
+    paths:
+      - .github/workflows/standard-182.yml
+permissions:
+  contents: read
+env:
+  SOURCE: 18d1d98cdad3c36ce4894457158c43430d532497
+concurrency:
+  group: release-standard-182
+  cancel-in-progress: false
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, platform: win, arch: x64, name: win}
+          - {os: macos-15, platform: mac, arch: arm64, name: mac-arm}
+          - {os: macos-15-intel, platform: mac, arch: x64, name: mac-intel}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Duucik/xVision
+          ref: ${{ env.SOURCE }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Подготовка обычной редакции на базе ITAA 1.8.2
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test -s license/public.key
+          node build/pair-edition.cjs standard
+          node .github/standard-182.cjs prepare
+      - run: npm install --no-audit --no-fund
+        working-directory: app
+      - run: npm test
+        working-directory: app
+      - run: node prepare-build.js
+        working-directory: app
+      - if: runner.os == 'macOS'
+        run: npm install --no-save --no-audit --no-fund electron-builder@26.18.0
+        working-directory: app
+      - name: Сборка установщика
+        working-directory: app
+        run: npx electron-builder --${{ matrix.platform }} --${{ matrix.arch }} --publish never
+      - if: runner.os == 'Windows'
+        name: Проверка установки и перехода с 1.7.3 на 1.8.2
+        working-directory: app
+        run: node .github/check-build.js
+      - name: Проверка версии, лицензирования, логотипа и канала обновления
+        working-directory: app
+        run: node .github/standard-182.cjs verify ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pair-standard-${{ matrix.name }}
+          path: |
+            app/dist/*Setup-*.exe
+            app/dist/*.exe.blockmap
+            app/dist/latest.yml
+            app/dist/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+  validate:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Duucik/xVision
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: staged
+          pattern: pair-standard-*
+      - name: Проверка пяти файлов и контрольной суммы обновления
+        run: |
+          node -e "require('./.github/pair-stage.cjs').validate('staged',{id:'standard',prefix:'xVision'},'1.8.2')"
+          sha256sum staged/pair-standard-*/* >> "$GITHUB_STEP_SUMMARY"
+  publish:
+    if: github.repository == 'Duucik/xVision-Standard' && github.ref == 'refs/heads/release/standard-1.8.2' && github.event_name == 'push'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: staged
+          pattern: pair-standard-*
+      - name: Опубликовать только проверенные файлы обычной xVision 1.8.2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node <<'NODE'
+          const fs=require('node:fs');
+          const assert=require('node:assert/strict');
+          const {createHash}=require('node:crypto');
+          const {execFileSync}=require('node:child_process');
+          const version='1.8.2', tag='v'+version, repo='Duucik/xVision-Standard';
+          const target='bc6443f480038d055f88291d2c11e3a9adc33e6f';
+          const gh=(...args)=>execFileSync('gh',args,{encoding:'utf8',maxBuffer:8*1024*1024});
+          const api=(endpoint,...args)=>JSON.parse(gh('api','repos/'+repo+'/'+endpoint,...args));
+          assert.equal(JSON.parse(gh('api','repos/Duucik/xVision/releases/latest')).tag_name,tag);
+          assert.equal(api('branches/main').commit.sha,target);
+          assert.ok(!api('git/matching-refs/tags/'+tag).some(t=>t.ref==='refs/tags/'+tag));
+          assert.ok(api('releases?per_page=100').every(r=>r.tag_name==='v1.7.3' && r.prerelease));
+          const win='xVision-Setup-'+version+'.exe';
+          const files=[
+            ['win',win], ['win',win+'.blockmap'], ['win','latest.yml'],
+            ['mac-arm','xVision-1.8.2-arm64.dmg'], ['mac-intel','xVision-1.8.2-x64.dmg']
+          ].map(([dir,name])=>{
+            const file='staged/pair-standard-'+dir+'/'+name;
+            const st=fs.lstatSync(file);
+            assert.ok(st.isFile() && st.size>0);
+            const digest='sha256:'+createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+            console.log(name,digest);
+            return {file,name,digest,size:st.size};
+          });
+          const notes=[
+            '## Что изменилось с версии 1.7.3',
+            '',
+            '- В Тренерской можно добавлять до трёх схем к упражнению и выгружать всю библиотеку упражнений и тренировок.',
+            '- Программа умеет ждать начала трансляции и записывать видео с камеры или OBS Virtual Camera.',
+            '- В режиме Relax панели скрываются во время рисования. Появилась стрелка от руки.',
+            '- На Mac перемотка двумя пальцами работает при просмотре матча и в редакторе клипа.',
+            '- На Windows обновление проверяет свободное место и сохраняет предыдущую копию программы до успешного запуска.',
+            '',
+            '## Установка',
+            '',
+            '- Windows x64 — **xVision-Setup-1.8.2.exe**.',
+            '- Mac с чипом Apple — **xVision-1.8.2-arm64.dmg**.',
+            '- Mac с процессором Intel — **xVision-1.8.2-x64.dmg**.',
+            '',
+            'Для активации нужен ключ с доступом к обычной xVision.',
+            '',
+            '[Исходный код сборки](https://github.com/Duucik/xVision/tree/'+process.env.SOURCE+')'
+          ].join('\n');
+          const draft=api('releases','-X','POST','-f','tag_name='+tag,'-f','target_commitish='+target,
+            '-f','name=xVision 1.8.2','-f','body='+notes,'-F','draft=true','-F','prerelease=false');
+          assert.ok(draft.draft && draft.tag_name===tag && Number.isSafeInteger(draft.id));
+          const route='releases/'+draft.id;
+          gh('release','upload',tag,...files.map(f=>f.file),'--repo',repo);
+          function verify(r,draftState) {
+            assert.equal(r.draft,draftState);
+            assert.equal(r.prerelease,false);
+            assert.equal(r.tag_name,tag);
+            assert.equal(r.id,draft.id);
+            assert.equal(r.assets.length,files.length);
+            for(const f of files) {
+              const asset=r.assets.find(a=>a.name===f.name);
+              assert.equal(asset?.state,'uploaded');
+              assert.equal(asset.size,f.size);
+              assert.equal(asset.digest,f.digest);
+            }
+          }
+          verify(api(route),true);
+          verify(api(route,'-X','PATCH','-F','draft=false','-F','prerelease=false','-f','make_latest=true'),false);
+          console.log('Published',api(route).html_url);
+          NODE
